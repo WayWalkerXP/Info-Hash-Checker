@@ -7,9 +7,11 @@ const ABS_SETTINGS_DEFAULTS = {
   absApiKey: ""
 };
 
-const SEARCH_LIMIT = 15;
+const SEARCH_LIMIT = 25;
 const AUTHOR_LOOKUP_LIMIT = 4;
 const REQUEST_TIMEOUT_MS = 15000;
+const EXPAND_BATCH_SIZE = 50;
+const MAX_EXPAND_ITEMS = 100;
 
 function absError(status) {
   if (status === 401 || status === 403) {
@@ -19,15 +21,24 @@ function absError(status) {
   return `Audiobookshelf returned ${status}.`;
 }
 
-async function absFetch(serverUrl, apiKey, path) {
+async function absFetch(serverUrl, apiKey, path, options = {}) {
+  const { method = "GET", body } = options;
+  const headers = {
+    Accept: "application/json",
+    Authorization: `Bearer ${apiKey}`
+  };
+
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+
   let response;
 
   try {
     response = await fetch(`${serverUrl}${path}`, {
-      headers: {
-        Accept: "application/json",
-        Authorization: `Bearer ${apiKey}`
-      },
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
     });
   } catch (error) {
@@ -64,64 +75,65 @@ async function bookLibraries(serverUrl, apiKey) {
   return libraries.filter(library => library && library.mediaType === "book" && library.id);
 }
 
-async function searchBooks(serverUrl, apiKey, libraryId, query) {
-  const trimmed = String(query || "").trim();
-  if (!trimmed) return [];
-
-  const payload = await absFetch(
-    serverUrl,
-    apiKey,
-    `/api/libraries/${encodeURIComponent(libraryId)}/search?q=${encodeURIComponent(trimmed)}&limit=${SEARCH_LIMIT}`
+function isExpandedBookItem(item) {
+  return Boolean(
+    item?.id &&
+    Array.isArray(item?.media?.audioFiles) &&
+    Array.isArray(item?.media?.metadata?.series)
   );
-
-  return (payload?.book || [])
-    .map(match => match?.libraryItem)
-    .filter(Boolean);
 }
 
-async function booksForMatchingAuthors(serverUrl, apiKey, libraryId, pageAuthors) {
-  const books = [];
+async function expandLibraryItems(serverUrl, apiKey, itemIds) {
+  const uniqueIds = Array.from(new Set(itemIds.filter(Boolean))).slice(0, MAX_EXPAND_ITEMS);
+  const expandedById = new Map();
 
-  for (const authorName of pageAuthors.slice(0, AUTHOR_LOOKUP_LIMIT)) {
-    const payload = await absFetch(
-      serverUrl,
-      apiKey,
-      `/api/libraries/${encodeURIComponent(libraryId)}/search?q=${encodeURIComponent(authorName)}&limit=5`
-    );
+  for (let i = 0; i < uniqueIds.length; i += EXPAND_BATCH_SIZE) {
+    const chunk = uniqueIds.slice(i, i + EXPAND_BATCH_SIZE);
 
-    const authors = (payload?.authors || []).filter(author =>
-      author?.id && InfohashAbs.authorsLikelyMatch([authorName], author.name)
-    );
+    try {
+      const payload = await absFetch(serverUrl, apiKey, "/api/items/batch/get", {
+        method: "POST",
+        body: { libraryItemIds: chunk }
+      });
 
-    for (const author of authors.slice(0, 2)) {
-      const authorPayload = await absFetch(
-        serverUrl,
-        apiKey,
-        `/api/authors/${encodeURIComponent(author.id)}?include=items`
-      );
-      const items = Array.isArray(authorPayload?.libraryItems)
-        ? authorPayload.libraryItems
-        : [];
-      books.push(...items);
+      for (const item of Array.isArray(payload?.libraryItems) ? payload.libraryItems : []) {
+        if (item?.id) {
+          expandedById.set(item.id, item);
+        }
+      }
+    } catch (error) {
+      for (let j = 0; j < chunk.length; j += 5) {
+        const subChunk = chunk.slice(j, j + 5);
+        const results = await Promise.allSettled(
+          subChunk.map(id =>
+            absFetch(serverUrl, apiKey, `/api/items/${encodeURIComponent(id)}?expanded=1`)
+          )
+        );
+
+        for (const result of results) {
+          if (result.status === "fulfilled" && result.value?.id) {
+            expandedById.set(result.value.id, result.value);
+          }
+        }
+      }
     }
   }
 
-  return books;
+  return expandedById;
 }
 
-async function findDuplicates(title, authors) {
+async function searchAbsBooks({ title, author, authors, series } = {}) {
   const settings = await readAbsSettings();
   if (!settings.ok) return settings;
 
-  const pageTitle = String(title || "").trim().slice(0, 300);
-  const pageAuthors = (Array.isArray(authors) ? authors : [])
-    .filter(author => typeof author === "string")
-    .map(author => author.trim())
-    .filter(Boolean)
-    .slice(0, AUTHOR_LOOKUP_LIMIT);
+  const titleQuery = String(title || "").trim().slice(0, 300);
+  const seriesQuery = String(series || "").trim().slice(0, 300);
+  const authorList = InfohashAbs.parseAuthorsInput(
+    author !== undefined ? author : authors
+  ).slice(0, AUTHOR_LOOKUP_LIMIT);
 
-  if (!pageTitle) {
-    return { ok: false, error: "This page has no title to check." };
+  if (!titleQuery && !seriesQuery && !authorList.length) {
+    return { ok: false, error: "Enter a title, author, or series to search." };
   }
 
   const libraries = await bookLibraries(settings.serverUrl, settings.apiKey);
@@ -129,23 +141,137 @@ async function findDuplicates(title, authors) {
     return { ok: false, error: "No book library was found on that server." };
   }
 
-  const items = [];
+  const searchCache = new Map();
+  const seenAuthorIds = new Set();
+  const candidates = new Map();
 
-  for (const library of libraries) {
-    items.push(...await searchBooks(settings.serverUrl, settings.apiKey, library.id, pageTitle));
-    items.push(...await booksForMatchingAuthors(
+  async function searchLibrary(libraryId, query) {
+    const trimmed = String(query || "").trim();
+    if (!trimmed) return null;
+
+    const cacheKey = `${libraryId}::${trimmed.toLowerCase()}`;
+    if (searchCache.has(cacheKey)) {
+      return searchCache.get(cacheKey);
+    }
+
+    const payload = await absFetch(
       settings.serverUrl,
       settings.apiKey,
-      library.id,
-      pageAuthors
-    ));
+      `/api/libraries/${encodeURIComponent(libraryId)}/search?q=${encodeURIComponent(trimmed)}&limit=${SEARCH_LIMIT}`
+    );
+    searchCache.set(cacheKey, payload);
+    return payload;
   }
 
-  const matches = InfohashAbs.selectDuplicateMatches(pageTitle, pageAuthors, items)
-    .map(match => ({
-      ...match,
-      itemUrl: `${settings.serverUrl}/item/${encodeURIComponent(match.id)}`
-    }));
+  function addCandidate(item, { fromMatchingSeries = false } = {}) {
+    if (!item?.id) return;
+    const existing = candidates.get(item.id);
+    if (!existing) {
+      candidates.set(item.id, { item, fromMatchingSeries });
+      return;
+    }
+
+    if (!isExpandedBookItem(existing.item) && isExpandedBookItem(item)) {
+      existing.item = item;
+    }
+    if (fromMatchingSeries) {
+      existing.fromMatchingSeries = true;
+    }
+  }
+
+  for (const library of libraries) {
+    if (titleQuery) {
+      const payload = await searchLibrary(library.id, titleQuery);
+      for (const entry of payload?.book || []) {
+        addCandidate(entry?.libraryItem);
+      }
+    }
+
+    if (seriesQuery) {
+      const payload = await searchLibrary(library.id, seriesQuery);
+      for (const seriesEntry of payload?.series || []) {
+        const seriesObj = seriesEntry?.series || seriesEntry;
+        if (InfohashAbs.seriesLikelyMatch(seriesQuery, seriesObj?.name || "")) {
+          for (const bookItem of Array.isArray(seriesEntry?.books) ? seriesEntry.books : []) {
+            addCandidate(bookItem, { fromMatchingSeries: true });
+          }
+        }
+      }
+      for (const entry of payload?.book || []) {
+        addCandidate(entry?.libraryItem);
+      }
+    }
+
+    if (authorList.length) {
+      for (const authorName of authorList) {
+        const payload = await searchLibrary(library.id, authorName);
+        for (const entry of payload?.book || []) {
+          addCandidate(entry?.libraryItem);
+        }
+
+        const matchingAuthors = (payload?.authors || [])
+          .filter(a => a?.id && InfohashAbs.authorsLikelyMatch([authorName], a.name))
+          .slice(0, 3);
+
+        for (const matchedAuthor of matchingAuthors) {
+          if (seenAuthorIds.has(matchedAuthor.id)) continue;
+          seenAuthorIds.add(matchedAuthor.id);
+
+          const authorPayload = await absFetch(
+            settings.serverUrl,
+            settings.apiKey,
+            `/api/authors/${encodeURIComponent(matchedAuthor.id)}?include=items`
+          );
+
+          for (const item of Array.isArray(authorPayload?.libraryItems) ? authorPayload.libraryItems : []) {
+            addCandidate(item);
+          }
+        }
+      }
+    }
+  }
+
+  const prelimCandidates = [];
+  for (const candidate of candidates.values()) {
+    const item = candidate.item;
+    const metadata = item?.media?.metadata || {};
+
+    if (titleQuery && !InfohashAbs.titleMatchesQuery(titleQuery, metadata.title, metadata.subtitle)) {
+      continue;
+    }
+
+    if (seriesQuery && !candidate.fromMatchingSeries) {
+      const hasKnownSeriesInfo = isExpandedBookItem(item) || typeof metadata.seriesName === "string";
+      if (hasKnownSeriesInfo) {
+        const prelim = InfohashAbs.extractBookDetails(item, seriesQuery);
+        if (!prelim || !prelim.seriesEntries.some(e => InfohashAbs.seriesLikelyMatch(seriesQuery, e.name))) {
+          continue;
+        }
+      }
+    }
+
+    prelimCandidates.push(candidate);
+  }
+
+  const idsToExpand = prelimCandidates
+    .filter(candidate => !isExpandedBookItem(candidate.item))
+    .map(candidate => candidate.item.id);
+
+  const expandedById = idsToExpand.length
+    ? await expandLibraryItems(settings.serverUrl, settings.apiKey, idsToExpand)
+    : new Map();
+
+  const mergedItems = prelimCandidates.map(
+    candidate => expandedById.get(candidate.item.id) || candidate.item
+  );
+
+  const matches = InfohashAbs.selectSearchMatches(
+    { title: titleQuery, authors: authorList, series: seriesQuery },
+    mergedItems
+  ).map(match => ({
+    ...match,
+    itemUrl: `${settings.serverUrl}/item/${encodeURIComponent(match.id)}`
+  }));
 
   return { ok: true, matches };
 }
@@ -177,8 +303,8 @@ async function testConnection(serverUrlInput, apiKeyInput) {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== "string") return;
 
-  if (message.type === "abs-check") {
-    findDuplicates(message.title, message.authors)
+  if (message.type === "abs-search" || message.type === "abs-check") {
+    searchAbsBooks(message)
       .then(sendResponse)
       .catch(error => {
         sendResponse({ ok: false, error: error.message || "Lookup failed." });
